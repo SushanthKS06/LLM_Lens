@@ -1,0 +1,277 @@
+# docker-compose.yml
+# Full infrastructure for LLM Lens observability platform
+# Dependencies: None (pure Docker Compose)
+
+services:
+  # Apache Kafka for message streaming
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    hostname: zookeeper
+    container_name: llm-lens-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-logs:/var/lib/zookeeper/log
+    networks:
+      - llm-lens-net
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    hostname: kafka
+    container_name: llm-lens-kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "9093:9093"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_SEGMENT_BYTES: 1073741824
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    networks:
+      - llm-lens-net
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+  # ClickHouse for analytical queries
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3
+    hostname: clickhouse
+    container_name: llm-lens-clickhouse
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    environment:
+      CLICKHOUSE_DB: llmlens
+      CLICKHOUSE_USER: llmlens
+      CLICKHOUSE_PASSWORD: llmlens
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./db/clickhouse/migrations:/docker-entrypoint-initdb.d
+    networks:
+      - llm-lens-net
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "localhost:8123/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # PostgreSQL with pgvector for relational data + embeddings
+  postgres:
+    image: pgvector/pgvector:pg16
+    hostname: postgres
+    container_name: llm-lens-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: llmlens
+      POSTGRES_USER: llmlens
+      POSTGRES_PASSWORD: llmlens
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - llm-lens-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U llmlens -d llmlens"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis for caching, rate limiting, Celery broker
+  redis:
+    image: redis:7-alpine
+    hostname: redis
+    container_name: llm-lens-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - llm-lens-net
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Ingestion API - receives events from SDK
+  ingestion-api:
+    build:
+      context: .
+      dockerfile: services/ingestion/Dockerfile
+    hostname: ingestion-api
+    container_name: llm-lens-ingestion-api
+    ports:
+      - "8000:8000"
+    environment:
+      - POSTGRES_URL=postgresql+asyncpg://llmlens:llmlens@postgres:5432/llmlens
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - REDIS_URL=redis://redis:6379/0
+      - JWT_SECRET=change-me-in-production-use-openssl-rand-hex-32
+      - LOG_LEVEL=INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - llm-lens-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Consumer - reads from Kafka, writes to ClickHouse
+  consumer:
+    build:
+      context: .
+      dockerfile: services/consumer/Dockerfile
+    hostname: consumer
+    container_name: llm-lens-consumer
+    environment:
+      - CLICKHOUSE_HOST=clickhouse
+      - CLICKHOUSE_PORT=9000
+      - CLICKHOUSE_DB=llmlens
+      - CLICKHOUSE_USER=llmlens
+      - CLICKHOUSE_PASSWORD=llmlens
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - KAFKA_TOPIC=llm.calls
+      - KAFKA_GROUP_ID=llm-lens-consumer
+      - LOG_LEVEL=INFO
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - llm-lens-net
+    restart: unless-stopped
+
+  # API - REST endpoints + WebSocket
+  api:
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    hostname: api
+    container_name: llm-lens-api
+    ports:
+      - "8001:8001"
+    environment:
+      - POSTGRES_URL=postgresql+asyncpg://llmlens:llmlens@postgres:5432/llmlens
+      - CLICKHOUSE_HOST=clickhouse
+      - CLICKHOUSE_PORT=9000
+      - CLICKHOUSE_DB=llmlens
+      - CLICKHOUSE_USER=llmlens
+      - CLICKHOUSE_PASSWORD=llmlens
+      - REDIS_URL=redis://redis:6379/0
+      - JWT_SECRET=change-me-in-production-use-openssl-rand-hex-32
+      - LOG_LEVEL=INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - llm-lens-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Workers - Celery workers for async tasks
+  workers:
+    build:
+      context: .
+      dockerfile: services/workers/Dockerfile
+    hostname: workers
+    container_name: llm-lens-workers
+    environment:
+      - POSTGRES_URL=postgresql+asyncpg://llmlens:llmlens@postgres:5432/llmlens
+      - CLICKHOUSE_HOST=clickhouse
+      - CLICKHOUSE_PORT=9000
+      - CLICKHOUSE_DB=llmlens
+      - CLICKHOUSE_USER=llmlens
+      - CLICKHOUSE_PASSWORD=llmlens
+      - REDIS_URL=redis://redis:6379/0
+      - EMBEDDING_MODEL=all-MiniLM-L6-v2
+      - JUDGE_MODEL=gpt-4o
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - LOG_LEVEL=INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - llm-lens-net
+    restart: unless-stopped
+
+  # Dashboard - React frontend
+  dashboard:
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+    hostname: dashboard
+    container_name: llm-lens-dashboard
+    ports:
+      - "3000:3000"
+    environment:
+      - VITE_API_URL=http://localhost:8001
+      - VITE_WS_URL=ws://localhost:8001
+    depends_on:
+      - api
+    networks:
+      - llm-lens-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+networks:
+  llm-lens-net:
+    driver: bridge
+
+volumes:
+  zookeeper-data:
+  zookeeper-logs:
+  kafka-data:
+  clickhouse-data:
+  postgres-data:
+  redis-data:

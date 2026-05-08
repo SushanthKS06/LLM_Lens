@@ -1,0 +1,39 @@
+# docker-compose.dev.yml
+# Development overrides for hot-reload and debugging
+# Usage: docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+
+services:
+  ingestion-api:
+    volumes:
+      - ./services/ingestion:/app
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=DEBUG
+
+  api:
+    volumes:
+      - ./services/api:/app
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=DEBUG
+
+  consumer:
+    volumes:
+      - ./services/consumer:/app
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=DEBUG
+
+  workers:
+    volumes:
+      - ./services/workers:/app
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=DEBUG
+
+  dashboard:
+    volumes:
+      - ./dashboard/src:/app/src
+    environment:
+      - VITE_API_URL=http://localhost:8001
+      - VITE_WS_URL=ws://localhost:8001

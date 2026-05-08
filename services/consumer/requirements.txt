@@ -1,0 +1,9 @@
+# services/consumer/requirements.txt
+# Dependencies for consumer service
+
+confluent-kafka>=2.3.0
+clickhouse-driver>=0.2.7
+sqlalchemy>=2.0.0
+structlog>=24.0.0
+llm-lens @ file:///app/sdk/python
+.
